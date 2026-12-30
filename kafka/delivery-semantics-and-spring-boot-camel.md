@@ -1,6 +1,9 @@
 # Kafka 4.x Delivery Semantics & Spring Boot + Apache Camel Guide
 
-A practical catch-up guide covering what delivery semantics modern Apache Kafka clients support, what has improved across Kafka 3.x and 4.x, and how to configure **Spring Boot + Apache Camel (`camel-kafka`)** so you **never miss a message** and **never double-process a message**.
+A practical catch-up guide covering:
+1. What delivery semantics modern Apache Kafka clients support and what improved across Kafka 3.x and 4.x.
+2. How to configure **Spring Boot + Apache Camel (`camel-kafka`)** so you **never miss a message** and **never double-process a message**.
+3. How to separate **transient vs. non-transient errors**, configure a **consumer circuit breaker**, avoid Kubernetes `CrashLoopBackOff` storms, and alert **Dynatrace**.
 
 ---
 
@@ -190,3 +193,161 @@ from("kafka:orders-in?groupId=order-enricher"
 1. **Always set `breakOnFirstError=true` when using manual commits:** Camel defaults `breakOnFirstError` to `false`. Without `true`, if record #3 in a polled batch of 50 fails, Camel logs the exception and processes record #4—whose manual commit implicitly acknowledges record #3 in Kafka, silently losing it.
 2. **Handle poison pills with a Dead Letter Topic (DLT):** Because `breakOnFirstError=true` halts and re-polls on unhandled exceptions, a malformed message will block its partition indefinitely unless `onException(...)` or `deadLetterChannel("kafka:orders-in.DLT")` routes unrecoverable records to a DLT and commits the offset.
 3. **Keep retry time below `max.poll.interval.ms`:** If synchronous retries exceed `max.poll.interval.ms` (default 5 minutes), the broker evicts your consumer and triggers a partition rebalance before your manual commit executes.
+
+---
+
+## Part 3: Transient vs. Non-Transient Errors, Circuit Breakers, Kubernetes & Dynatrace
+
+Apache Camel provides native building blocks for separating unrecoverable "poison pill" records from infrastructure outages, pausing or stopping the Kafka consumer via a circuit breaker, and alerting Dynatrace without triggering Kubernetes rebalance storms.
+
+```mermaid
+flowchart TD
+    A["Poll Kafka Record (autoCommitEnable=false)"] --> B["Route Processing (Validate + Downstream Call)"]
+    B -->|Success| C["Commit Kafka Offset (KafkaManualCommit)"]
+    B -->|"Non-Transient Error (Validation / JSON / HTTP 4xx)"| D["onException: maximumRedeliveries(0)"]
+    D --> E["Publish to Error Topic (orders.error)"]
+    E --> C
+    B -->|"Transient Error (Network / DB Timeout / HTTP 5xx)"| F["onException: Short Exponential Backoff Retry"]
+    F -->|Still Failing| G["Do NOT Commit Offset; Trip Consumer Circuit Breaker"]
+    G --> H["Suspend / Pause Kafka Consumer (Open State)"]
+    H --> I{"Half-Open Recovery Check"}
+    I -->|Downstream Healthy| J["Close Circuit & Resume Kafka Consumer"]
+    I -->|"Exceeds Max Outage Threshold"| K["Hard-Stop Camel Route + Send Dynatrace Alert"]
+```
+
+### 1. Splitting Non-Transient vs. Transient Exceptions (`onException`)
+
+Camel matches `onException(...)` clauses by most-specific exception type:
+
+- **Non-Transient Errors (Poison Pills):** Catch validation, parsing, or HTTP `4xx` rejections (`JsonProcessingException`, `ValidationException`). Set `maximumRedeliveries(0)` and `handled(true)`, forward the payload + error headers to `kafka:<topic>.error`, and **commit the Kafka offset** (`KafkaManualCommit`) so the partition moves past the bad record immediately without tripping any circuit breaker.
+- **Transient Errors (Downstream Outages):** Catch `IOException`, `SocketTimeoutException`, `TransientDataAccessException`, or HTTP `502`/`503`/`504`. Because the message itself is valid, never send it to the error queue and never commit its offset—run bounded short retries with exponential backoff and leave `handled(false)` so the consumer circuit breaker observes the failure.
+
+### 2. Native Consumer Circuit Breaker Options in Camel
+
+Camel includes two built-in mechanisms for pausing/suspending `camel-kafka` during downstream outages:
+
+#### Option A: Pausable Consumer EIP (`KafkaConsumerListener`)
+- Configured via `.pausable(new KafkaConsumerListener(), () -> isDownstreamHealthy())`.
+- Uses Kafka's native `consumer.pause()` and `consumer.seek()` under the hood: Camel seeks back to the failed record and pauses partition fetching **while keeping background consumer heartbeats alive** (preventing expensive consumer group rebalances across pods).
+- Automatically resumes when your health check (or a `camel-resilience4j` circuit breaker state check) returns `true`.
+
+#### Option B: `ThrottlingExceptionRoutePolicy` (Consumer Circuit Breaker + Stop Escalation)
+- Attached via `.routePolicy(...)`. Opens the circuit and **suspends the Kafka consumer** after `failureThreshold` transient exceptions within `failureWindow` ms.
+- After `halfOpenAfter` ms, invokes a custom `ThrottlingExceptionHalfOpenHandler` to test downstream health. If recovery checks continue failing past your threshold, you can permanently stop the consumer route (`stopRouteAsync(...)`) and trigger an alert.
+
+### 3. Stopping the Consumer vs. Stopping the Kubernetes Pod
+
+Camel integrates with Spring Boot Actuator Kubernetes probes via `camel-health` (`camelLivenessState` / `camelReadinessState`), **but killing the Kubernetes pod on a downstream outage is usually an anti-pattern**:
+
+- **The K8s `CrashLoopBackOff` Trap:** Kubernetes `Deployment` pods run with `restartPolicy: Always`. If you call `System.exit(...)` or flip `LivenessState.BROKEN` when an external network/API is down, Kubernetes immediately restarts the container. The new pod rejoins the Kafka consumer group (triggering partition rebalances across sibling pods), hits the same dead network, and enters `CrashLoopBackOff`.
+- **Recommended K8s Strategy:**
+  1. **Stop or suspend the Camel Kafka consumer route** (`getContext().getRouteController().stopRouteAsync("orders-route")`) while keeping the Spring Boot JVM up—zero lost messages, zero bad offset commits, and zero `CrashLoopBackOff` thrashing.
+  2. Only fail `LivenessState.BROKEN` (`AvailabilityChangeEvent.publish(appContext, LivenessState.BROKEN)`) when local pod state itself is corrupted and a container restart will fix it.
+
+### 4. Alerting Dynatrace
+
+Two clean approaches work with Spring Boot + Camel on Kubernetes:
+
+1. **Direct Event Push — Dynatrace Events API v2 (`POST /api/v2/events/ingest`):** Send a `CUSTOM_ALERT` payload from a dedicated `direct:dynatrace-alert` Camel sub-route (`camel-http`) when the circuit breaker escalates to stopping the consumer. Davis AI immediately raises a Problem correlated to the service/workload.
+2. **Zero-Code Metrics — `camel-micrometer` + Dynatrace OneAgent:** Expose Camel route status and Resilience4j circuit breaker state via Spring Boot Actuator Micrometer metrics. Dynatrace OneAgent scrapes them automatically, and a Dynatrace **Metric Event** alerts whenever `circuitbreaker.state == open` or active route consumers drop to `0`.
+
+### Complete Spring Boot + Camel 4 Reference Example
+
+```java
+@Component
+public class ResilientKafkaRoute extends RouteBuilder {
+
+    @Override
+    public void configure() {
+
+        // 1. NON-TRANSIENT (Poison Pill) -> Error Topic + Commit Offset Immediately
+        onException(JsonProcessingException.class, ValidationException.class)
+            .maximumRedeliveries(0)
+            .handled(true)
+            .setHeader("ErrorReason", exceptionMessage())
+            .to("kafka:orders.error")
+            .process(this::commitKafkaOffset);
+
+        // 2. TRANSIENT (Network / 503 / DB Timeout) -> Short Backoff Retry, Then Trip Circuit Breaker
+        onException(IOException.class, TransientDataAccessException.class)
+            .maximumRedeliveries(3)
+            .redeliveryDelay(2000)
+            .useExponentialBackOff()
+            .backOffMultiplier(2.0)
+            .handled(false); // Do NOT commit offset; propagate failure to RoutePolicy
+
+        // 3. CONSUMER CIRCUIT BREAKER: Open after 5 transient errors in 60s; probe every 30s
+        ThrottlingExceptionRoutePolicy circuitBreakerPolicy =
+            new ThrottlingExceptionRoutePolicy(
+                5,
+                60_000,
+                30_000,
+                List.of(IOException.class, TransientDataAccessException.class)
+            );
+
+        AtomicInteger failedHalfOpenChecks = new AtomicInteger(0);
+        circuitBreakerPolicy.setHalfOpenHandler(() -> {
+            if (checkDownstreamHealth()) {
+                failedHalfOpenChecks.set(0);
+                return true; // Close circuit & resume Kafka consumer
+            }
+            // Escalate after 5 failed half-open probes (~2.5 minutes down): alert & stop consumer
+            if (failedHalfOpenChecks.incrementAndGet() >= 5) {
+                ProducerTemplate tpl = getContext().createProducerTemplate();
+                tpl.sendBody("direct:dynatrace-alert", "orders-route stopped: downstream unreachable");
+                getContext().getRouteController().stopRouteAsync("orders-route");
+            }
+            return false; // Keep circuit open
+        });
+
+        // MAIN KAFKA CONSUMER ROUTE
+        from("kafka:orders-in?groupId=order-service"
+                + "&autoCommitEnable=false"
+                + "&allowManualCommit=true"
+                + "&breakOnFirstError=true")
+            .routeId("orders-route")
+            .routePolicy(circuitBreakerPolicy)
+            .bean(OrderValidator.class, "validate")   // Throws ValidationException (non-transient)
+            .to("http://downstream-api/orders")       // Throws IOException (transient)
+            .process(this::commitKafkaOffset);
+
+        // DYNATRACE EVENTS API V2 SUB-ROUTE
+        from("direct:dynatrace-alert")
+            .routeId("dynatrace-alert-route")
+            .setHeader("Authorization", simple("Api-Token {{dynatrace.api-token}}"))
+            .setHeader(Exchange.CONTENT_TYPE, constant("application/json"))
+            .setBody(simple("""
+                {
+                  "eventType": "CUSTOM_ALERT",
+                  "title": "Camel Kafka Consumer Circuit Breaker Escalated",
+                  "properties": {
+                    "service": "order-service",
+                    "detail": "${body}"
+                  }
+                }
+                """))
+            .to("https://{{dynatrace.env-id}}.live.dynatrace.com/api/v2/events/ingest");
+    }
+
+    private void commitKafkaOffset(Exchange exchange) {
+        KafkaManualCommit manual = exchange.getIn()
+            .getHeader(KafkaConstants.MANUAL_COMMIT, KafkaManualCommit.class);
+        if (manual != null) {
+            manual.commit();
+        }
+    }
+
+    private boolean checkDownstreamHealth() {
+        // Lightweight socket or health endpoint probe against downstream dependency
+        return true;
+    }
+}
+```
+
+### Official Apache Camel Documentation References
+
+- **Exception Clause (`onException`):** https://camel.apache.org/manual/exception-clause.html
+- **Pausable Consumer EIP (`KafkaConsumerListener`):** https://camel.apache.org/components/next/eips/pausable-eip.html
+- **RoutePolicy & `ThrottlingExceptionRoutePolicy`:** https://camel.apache.org/manual/route-policy.html
+- **Circuit Breaker EIP (`camel-resilience4j`):** https://camel.apache.org/components/next/eips/circuitBreaker-eip.html
+- **Camel Health Checks (`camel-health` / K8s Probes):** https://camel.apache.org/manual/health-check.html
