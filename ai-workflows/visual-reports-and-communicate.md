@@ -142,3 +142,59 @@ Examples:
 End every drafted reply with one line stating:
 - **Who** you're waiting on and **what reply/decision** you need.
 - For **Pro Tip** mode, restate the **how-to-track signal** and when to check back.
+
+---
+
+## Part 3: GitHub Copilot Quick Setup (VS Code / Work)
+
+### 1. Where to Put the Files
+
+```text
+your-repo/
+├── .github/
+│   ├── copilot-instructions.md       # Loaded automatically in Copilot Chat
+│   └── prompts/
+│       └── communicate.prompt.md     # Enables /communicate slash command
+└── docs/
+    └── reports/                      # Add to .gitignore if internal/sensitive
+```
+
+### 2. Minimal `.github/copilot-instructions.md`
+
+```markdown
+# Workspace Instructions
+
+## Visual HTML Reports
+- Save architecture reviews, audits, and multi-section guides as self-contained HTML files in `docs/reports/<topic>/<YYYY-MM-DD>-<slug>.html` (no external CDNs).
+- Include adaptive light/dark theme (`color-scheme: light dark`, CSS `light-dark()` with `prefers-color-scheme` fallback), a top TOC, KPI strip, inline SVG diagrams, and a link back to `../index.html`.
+- When follow-up questions add a new concept or layer, **append** a new numbered section and SVG diagram to the existing report instead of recreating it.
+- Prepend new reports to `#reports-grid` in `docs/reports/index.html`.
+- When serving locally, run `python serve_reports.py` bound strictly to `127.0.0.1:8765` and return `http://localhost:8765/...` links.
+
+## Outbound Communication (Layer 2)
+- Never paste a full research report into an email to someone else; distill it into 60–160 words with one clear ask.
+- Use email-safe HTML (inline CSS + single-column `<table>`, max 600px; no `<style>` blocks, CSS variables, or Grid).
+```
+
+### 3. Reusable `.github/prompts/communicate.prompt.md`
+
+```markdown
+---
+mode: agent
+description: Turn a report or notes into a short, human-sounding HTML email draft for Outlook
+---
+
+Distill the referenced source into a **Layer 2 outbound email** (never mirror the full report).
+
+1. Pick the mode: **Proposal** (80–140w), **Pro Tip** (75–120w), **Questions** (90–160w), or **FYI** (60–130w).
+2. Follow anti-AI rules: lead with the conclusion, round numbers, bold only key numbers/asks, state caveats in the same sentence, strip internal tool/debug noise, and count words against the cap.
+3. Write the email as **Outlook-safe HTML** (inline CSS, single-column `<table>`, max width `580–600px`, no `<style>` tags or CSS variables) to `docs/reports/scratch/email-draft.html`.
+4. Return the subject line, mode, word count, and one line stating who you are waiting on and what reply you need.
+```
+
+### 4. Practical Work Tips
+
+- **Outlook paste workflow (no email CLI required):** Open `docs/reports/scratch/email-draft.html` in your browser, press `Ctrl+A` → `Ctrl+C`, and paste straight into a new Outlook draft — inline table formatting stays intact.
+- **No auto-start needed on locked-down PCs:** Just run `python serve_reports.py` on demand when you want `http://localhost:8765/...`, or open the `.html` files directly via `file://`.
+- **Keep internal data local:** Add `docs/reports/` (or wherever you store internal reports) to `.gitignore` so work notes never get pushed by mistake.
+
